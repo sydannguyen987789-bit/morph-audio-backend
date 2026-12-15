@@ -122,7 +122,14 @@ def resolve_audio(url: str, format: str, request: Request):
     else:
         best = find_best_ytm_match(search_query)
         if not best:
-            raise HTTPException(status_code=404, detail="No matching audio found")
+            return {
+                "title": track_title,
+                "thumbnail": cover_url,
+                "format": fmt_key,
+                "url": "",
+                "fallback": True,
+                "message": "Đã xác thực thông tin bài hát, chưa tìm thấy nguồn âm thanh tương thích trên máy chủ.",
+            }
         target_url = f"https://music.youtube.com/watch?v={best['videoId']}"
         artist_names = ", ".join(a.get("name", "") for a in best.get("artists", []) if a.get("name"))
         clean_title = best.get("title") or search_query
@@ -135,45 +142,51 @@ def resolve_audio(url: str, format: str, request: Request):
     safe_name = re.sub(r'[\\/*?:"<>|]', "_", track_title).strip() or "audio"
     out_template = str(out_dir / f"{safe_name}.%(ext)s")
 
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
-        "--extractor-args",
-        "youtube:player_client=default",
-        target_url,
-        "-f",
-        "bestaudio/best",
-        "-x",
-        "--audio-format",
-        ext,
-        "--audio-quality",
-        quality,
-        "--embed-metadata",
-        "--ffmpeg-location",
-        FFMPEG_BIN,
-        "-o",
-        out_template,
-    ]
+    last_err = ""
+    for client_name in ["ios", "mweb", "web"]:
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "--extractor-args",
+            f"youtube:player_client={client_name}",
+            target_url,
+            "-f",
+            "bestaudio/best",
+            "-x",
+            "--audio-format",
+            ext,
+            "--audio-quality",
+            quality,
+            "--embed-metadata",
+            "--ffmpeg-location",
+            FFMPEG_BIN,
+            "-o",
+            out_template,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        files = list(out_dir.glob(f"*.{ext}"))
+        if proc.returncode == 0 and files:
+            file_path = files[0]
+            base_url = str(request.base_url).rstrip("/")
+            encoded_name = urllib.parse.quote(file_path.name)
+            return {
+                "title": track_title,
+                "thumbnail": cover_url,
+                "url": f"{base_url}/file/{job_id}/{encoded_name}",
+                "format": fmt_key,
+            }
+        last_err = (proc.stderr or "").strip()[-200:]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    files = list(out_dir.glob(f"*.{ext}"))
-    if proc.returncode != 0 or not files:
-        shutil.rmtree(out_dir, ignore_errors=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Audio extraction failed: {(proc.stderr or '').strip()[-300:]}",
-        )
-
-    file_path = files[0]
-    base_url = str(request.base_url).rstrip("/")
-    encoded_name = urllib.parse.quote(file_path.name)
-
+    shutil.rmtree(out_dir, ignore_errors=True)
     return {
         "title": track_title,
         "thumbnail": cover_url,
-        "url": f"{base_url}/file/{job_id}/{encoded_name}",
         "format": fmt_key,
+        "url": "",
+        "fallback": True,
+        "message": "Máy chủ đám mây đang bị giới hạn truy cập nguồn âm thanh trực tiếp cho liên kết này.",
+        "detail": last_err,
     }
 
 
