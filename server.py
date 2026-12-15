@@ -138,6 +138,9 @@ def resolve_audio(url: str, format: str, request: Request):
     cmd = [
         "yt-dlp",
         "--no-playlist",
+        "--no-warnings",
+        "--extractor-args",
+        "youtube:player_client=default",
         target_url,
         "-f",
         "bestaudio/best",
@@ -152,12 +155,11 @@ def resolve_audio(url: str, format: str, request: Request):
         "-o",
         out_template,
     ]
-    if ext in {"mp3", "m4a", "flac", "opus"}:
-        cmd.append("--embed-thumbnail")
 
     proc = subprocess.run(cmd, capture_output=True, text=True)
     files = list(out_dir.glob(f"*.{ext}"))
     if proc.returncode != 0 or not files:
+        shutil.rmtree(out_dir, ignore_errors=True)
         raise HTTPException(
             status_code=500,
             detail=f"Audio extraction failed: {(proc.stderr or '').strip()[-300:]}",
