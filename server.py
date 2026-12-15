@@ -29,27 +29,49 @@ DOWNLOAD_DIR = Path("/tmp/morph_audio")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 FORMAT_MAP = {
-    "m4a-128": ("m4a", "128K"),
-    "m4a-256": ("m4a", "256K"),
-    "mp3-128": ("mp3", "128K"),
-    "mp3-320": ("mp3", "320K"),
-    "opus-160": ("opus", "160K"),
-    "flac": ("flac", "0"),
-    "alac": ("m4a", "0"),
-    "wav": ("wav", "0"),
+    "m4a-128": ("m4a", ["-c:a", "aac", "-b:a", "128k"]),
+    "m4a-256": ("m4a", ["-c:a", "aac", "-b:a", "256k"]),
+    "mp3-128": ("mp3", ["-c:a", "libmp3lame", "-b:a", "128k"]),
+    "mp3-320": ("mp3", ["-c:a", "libmp3lame", "-b:a", "320k"]),
+    "opus-160": ("opus", ["-c:a", "libopus", "-b:a", "160k"]),
+    "flac": ("flac", ["-c:a", "flac"]),
+    "alac": ("m4a", ["-c:a", "alac"]),
+    "wav": ("wav", ["-c:a", "pcm_s16le"]),
 }
+
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee",
+    "https://pipedapi.nosebs.ru",
+]
+
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yewtu.be",
+]
+
+
+def http_get_json(url: str, timeout: int = 12) -> dict:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def get_spotify_oembed(spotify_url: str) -> dict:
     encoded = urllib.parse.quote(spotify_url, safe="")
-    oembed_url = f"https://open.spotify.com/oembed?url={encoded}"
-    req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return {
-            "title": data.get("title", "").strip(),
-            "thumbnail": data.get("thumbnail_url", "").strip(),
-        }
+    data = http_get_json(f"https://open.spotify.com/oembed?url={encoded}", timeout=10)
+    return {
+        "title": data.get("title", "").strip(),
+        "thumbnail": data.get("thumbnail_url", "").strip(),
+    }
 
 
 def score_ytm_item(item: dict, query_lower: str) -> int:
@@ -87,6 +109,40 @@ def find_best_ytm_match(query: str) -> Optional[dict]:
     return valid[0]
 
 
+def extract_video_id(raw_url: str) -> Optional[str]:
+    m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", raw_url)
+    return m.group(1) if m else None
+
+
+def fetch_direct_audio_stream(video_id: str) -> Optional[str]:
+    for base in PIPED_INSTANCES:
+        try:
+            data = http_get_json(f"{base}/streams/{video_id}", timeout=10)
+            streams = data.get("audioStreams") or []
+            streams = [s for s in streams if s.get("url")]
+            if streams:
+                streams.sort(key=lambda s: int(s.get("bitrate") or 0), reverse=True)
+                return streams[0]["url"]
+        except Exception:
+            continue
+
+    for base in INVIDIOUS_INSTANCES:
+        try:
+            data = http_get_json(f"{base}/api/v1/videos/{video_id}", timeout=10)
+            formats = data.get("adaptiveFormats") or []
+            audio_only = [
+                f for f in formats
+                if f.get("url") and str(f.get("type", "")).startswith("audio/")
+            ]
+            if audio_only:
+                audio_only.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=True)
+                return audio_only[0]["url"]
+        except Exception:
+            continue
+
+    return None
+
+
 @app.get("/health")
 def health_check():
     return {"status": "ok", "ffmpeg": shutil.which("ffmpeg") is not None}
@@ -101,7 +157,7 @@ def resolve_audio(url: str, format: str, request: Request):
     if fmt_key not in FORMAT_MAP:
         raise HTTPException(status_code=400, detail=f"Unsupported format: {format}")
 
-    ext, quality = FORMAT_MAP[fmt_key]
+    ext, ffmpeg_codec_args = FORMAT_MAP[fmt_key]
     raw_input = url.strip()
     search_query = raw_input
     cover_url = ""
@@ -117,9 +173,9 @@ def resolve_audio(url: str, format: str, request: Request):
             raise HTTPException(status_code=400, detail=f"Cannot read Spotify track info: {exc}")
 
     track_title = search_query
-    if raw_input.startswith(("http://", "https://")) and "open.spotify.com" not in raw_input:
-        target_url = raw_input
-    else:
+    video_id = extract_video_id(raw_input)
+
+    if not video_id:
         best = find_best_ytm_match(search_query)
         if not best:
             return {
@@ -128,65 +184,66 @@ def resolve_audio(url: str, format: str, request: Request):
                 "format": fmt_key,
                 "url": "",
                 "fallback": True,
-                "message": "Đã xác thực thông tin bài hát, chưa tìm thấy nguồn âm thanh tương thích trên máy chủ.",
+                "message": "Đã xác thực thông tin bài hát, chưa tìm thấy nguồn âm thanh tương thích.",
             }
-        target_url = f"https://music.youtube.com/watch?v={best['videoId']}"
+        video_id = best["videoId"]
         artist_names = ", ".join(a.get("name", "") for a in best.get("artists", []) if a.get("name"))
         clean_title = best.get("title") or search_query
         track_title = f"{artist_names} - {clean_title}" if artist_names else clean_title
+
+    stream_url = fetch_direct_audio_stream(video_id)
+    if not stream_url:
+        return {
+            "title": track_title,
+            "thumbnail": cover_url,
+            "format": fmt_key,
+            "url": "",
+            "fallback": True,
+            "message": "Các máy chủ trung gian đang bận hoặc giới hạn bài này, vui lòng thử lại sau ít phút.",
+        }
 
     job_id = str(uuid.uuid4())
     out_dir = DOWNLOAD_DIR / job_id
     out_dir.mkdir(parents=True, exist_ok=True)
 
     safe_name = re.sub(r'[\\/*?:"<>|]', "_", track_title).strip() or "audio"
-    out_template = str(out_dir / f"{safe_name}.%(ext)s")
+    out_file = out_dir / f"{safe_name}.{ext}"
 
-    last_err = ""
-    for client_name in ["ios", "mweb", "web"]:
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--extractor-args",
-            f"youtube:player_client={client_name}",
-            target_url,
-            "-f",
-            "bestaudio/best",
-            "-x",
-            "--audio-format",
-            ext,
-            "--audio-quality",
-            quality,
-            "--embed-metadata",
-            "--ffmpeg-location",
-            FFMPEG_BIN,
-            "-o",
-            out_template,
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        files = list(out_dir.glob(f"*.{ext}"))
-        if proc.returncode == 0 and files:
-            file_path = files[0]
-            base_url = str(request.base_url).rstrip("/")
-            encoded_name = urllib.parse.quote(file_path.name)
-            return {
-                "title": track_title,
-                "thumbnail": cover_url,
-                "url": f"{base_url}/file/{job_id}/{encoded_name}",
-                "format": fmt_key,
-            }
-        last_err = (proc.stderr or "").strip()[-200:]
+    cmd = [
+        FFMPEG_BIN,
+        "-y",
+        "-user_agent",
+        "Mozilla/5.0",
+        "-i",
+        stream_url,
+        "-vn",
+        *ffmpeg_codec_args,
+        "-metadata",
+        f"title={track_title}",
+        str(out_file),
+    ]
 
-    shutil.rmtree(out_dir, ignore_errors=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    if proc.returncode != 0 or not out_file.exists():
+        shutil.rmtree(out_dir, ignore_errors=True)
+        return {
+            "title": track_title,
+            "thumbnail": cover_url,
+            "format": fmt_key,
+            "url": "",
+            "fallback": True,
+            "message": "Không thể chuyển đổi định dạng cho luồng âm thanh này.",
+            "detail": (proc.stderr or "").strip()[-200:],
+        }
+
+    base_url = str(request.base_url).rstrip("/")
+    encoded_name = urllib.parse.quote(out_file.name)
+
     return {
         "title": track_title,
         "thumbnail": cover_url,
+        "url": f"{base_url}/file/{job_id}/{encoded_name}",
         "format": fmt_key,
-        "url": "",
-        "fallback": True,
-        "message": "Máy chủ đám mây đang bị giới hạn truy cập nguồn âm thanh trực tiếp cho liên kết này.",
-        "detail": last_err,
     }
 
 
