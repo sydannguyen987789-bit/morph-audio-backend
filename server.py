@@ -6,7 +6,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -103,7 +103,7 @@ def score_ytm_item(item: dict, query_lower: str) -> int:
     return score
 
 
-def find_ytm_candidates(query: str) -> list[dict]:
+def find_ytm_candidates(query: str) -> List[dict]:
     candidates = ytmusic.search(query, filter="songs", limit=6) or []
     if not candidates:
         candidates = ytmusic.search(query, limit=6) or []
@@ -153,4 +153,120 @@ def health_check():
 
 
 @app.get("/resolve")
-def resolve_audio(url: str
+def resolve_audio(url: str, format: str, request: Request):
+    if not url or not url.strip():
+        raise HTTPException(status_code=400, detail="Missing url parameter")
+
+    fmt_key = format.lower().strip()
+    if fmt_key not in FORMAT_MAP:
+        raise HTTPException(status_code=400, detail=f"Unsupported format: {format}")
+
+    ext, ffmpeg_codec_args = FORMAT_MAP[fmt_key]
+    raw_input = url.strip()
+    search_query = raw_input
+    cover_url = ""
+
+    if "open.spotify.com" in raw_input:
+        try:
+            meta = get_spotify_oembed(raw_input)
+            if not meta["title"]:
+                raise ValueError("Empty title from oEmbed")
+            search_query = meta["title"]
+            cover_url = meta["thumbnail"]
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Cannot read Spotify track info: {exc}")
+
+    track_title = search_query
+    direct_vid = extract_video_id(raw_input)
+    candidate_ids: List[str] = []
+
+    if direct_vid:
+        candidate_ids.append(direct_vid)
+    else:
+        candidates = find_ytm_candidates(search_query)
+        if not candidates:
+            return {
+                "title": track_title,
+                "thumbnail": cover_url,
+                "format": fmt_key,
+                "url": "",
+                "fallback": True,
+                "message": "Đã xác thực thông tin bài hát, chưa tìm thấy nguồn âm thanh tương thích.",
+            }
+        top = candidates[0]
+        artist_names = ", ".join(a.get("name", "") for a in top.get("artists", []) if a.get("name"))
+        clean_title = top.get("title") or search_query
+        track_title = f"{artist_names} - {clean_title}" if artist_names else clean_title
+        candidate_ids = [c["videoId"] for c in candidates[:3]]
+
+    stream_url = None
+    for vid in candidate_ids:
+        stream_url = fetch_direct_audio_stream(vid)
+        if stream_url:
+            break
+
+    if not stream_url:
+        return {
+            "title": track_title,
+            "thumbnail": cover_url,
+            "format": fmt_key,
+            "url": "",
+            "fallback": True,
+            "message": "Các máy chủ trung gian đang bận hoặc giới hạn bài này, vui lòng thử lại sau ít phút.",
+        }
+
+    job_id = str(uuid.uuid4())
+    out_dir = DOWNLOAD_DIR / job_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_name = re.sub(r'[\\/*?:"<>|]', "_", track_title).strip() or "audio"
+    out_file = out_dir / f"{safe_name}.{ext}"
+
+    cmd = [
+        FFMPEG_BIN,
+        "-y",
+        "-user_agent",
+        "Mozilla/5.0",
+        "-i",
+        stream_url,
+        "-vn",
+        *ffmpeg_codec_args,
+        "-metadata",
+        f"title={track_title}",
+        str(out_file),
+    ]
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    if proc.returncode != 0 or not out_file.exists():
+        shutil.rmtree(out_dir, ignore_errors=True)
+        return {
+            "title": track_title,
+            "thumbnail": cover_url,
+            "format": fmt_key,
+            "url": "",
+            "fallback": True,
+            "message": "Không thể chuyển đổi định dạng cho luồng âm thanh này.",
+            "detail": (proc.stderr or "").strip()[-200:],
+        }
+
+    base_url = str(request.base_url).rstrip("/")
+    encoded_name = urllib.parse.quote(out_file.name)
+
+    return {
+        "title": track_title,
+        "thumbnail": cover_url,
+        "url": f"{base_url}/file/{job_id}/{encoded_name}",
+        "format": fmt_key,
+    }
+
+
+@app.get("/file/{job_id}/{filename}")
+def serve_file(job_id: str, filename: str):
+    file_path = DOWNLOAD_DIR / job_id / filename
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(
+        path=str(file_path),
+        filename=filename,
+        media_type="application/octet-stream",
+    )
