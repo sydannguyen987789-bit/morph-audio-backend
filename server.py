@@ -42,60 +42,40 @@ FORMAT_MAP = {
 }
 
 
+SECRET_COOKIE_CANDIDATES = [
+    Path("/etc/secrets/cookies.txt"),
+    Path("cookies.txt"),
+    Path("/app/cookies.txt"),
+]
+
+
+def get_raw_cookies() -> str:
+    env_cookies = os.environ.get("YT_COOKIES", "").strip()
+    if env_cookies:
+        return env_cookies
+    for candidate in SECRET_COOKIE_CANDIDATES:
+        if candidate.is_file():
+            content = candidate.read_text(encoding="utf-8", errors="ignore").strip()
+            if content:
+                return content
+    return ""
+
+
 def sync_cookie_file() -> Optional[str]:
-    raw_cookies = os.environ.get("YT_COOKIES", "").strip()
+    raw_cookies = get_raw_cookies()
     if not raw_cookies:
         return None
     COOKIE_FILE.write_text(raw_cookies + "\n", encoding="utf-8")
     return str(COOKIE_FILE)
 
 
-def get_spotify_oembed(spotify_url: str) -> dict:
-    encoded = urllib.parse.quote(spotify_url, safe="")
-    oembed_url = f"https://open.spotify.com/oembed?url={encoded}"
-    req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return {
-            "title": data.get("title", "").strip(),
-            "thumbnail": data.get("thumbnail_url", "").strip(),
-        }
-
-
-def score_ytm_item(item: dict, query_lower: str) -> int:
-    score = 0
-    title = (item.get("title") or "").lower()
-    artists = " ".join(a.get("name", "") for a in item.get("artists", [])).lower()
-    combined = f"{title} {artists}"
-
-    if "topic" in artists:
-        score += 25
-    if item.get("resultType") == "song":
-        score += 15
-
-    for token in re.findall(r"\w+", query_lower):
-        if len(token) > 2 and token in combined:
-            score += 5
-
-    noisy_words = ["cover", "live", "karaoke", "instrumental", "remix", "nightcore", "slowed", "sped up", "8d"]
-    for word in noisy_words:
-        if word in title and word not in query_lower:
-            score -= 30
-
-    return score
-
-
-def find_ytm_candidates(query: str) -> List[dict]:
-    candidates = ytmusic.search(query, filter="songs", limit=5) or []
-    if not candidates:
-        candidates = ytmusic.search(query, limit=5) or []
-    valid = [c for c in candidates if c.get("videoId")]
-    q_lower = query.lower()
-    valid.sort(key=lambda item: score_ytm_item(item, q_lower), reverse=True)
-    return valid
-
-
 @app.get("/health")
+def health_check():
+    return {
+        "status": "ok",
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "has_cookies": bool(get_raw_cookies()),
+    }
 def health_check():
     return {
         "status": "ok",
