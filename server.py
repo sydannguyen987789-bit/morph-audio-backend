@@ -58,6 +58,10 @@ INVIDIOUS_INSTANCES = [
     "https://vid.puffyan.us",
 ]
 
+COBALT_ENDPOINTS = [
+    "https://api.cobalt.tools/",
+]
+
 
 def http_get_json(url: str, timeout: int = 8) -> dict:
     req = urllib.request.Request(
@@ -66,6 +70,22 @@ def http_get_json(url: str, timeout: int = 8) -> dict:
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
             "Accept": "application/json",
         },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def http_post_json(url: str, payload: dict, timeout: int = 10) -> dict:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+        method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -141,6 +161,19 @@ def fetch_direct_audio_stream(video_id: str) -> Optional[str]:
             if audio_only:
                 audio_only.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=True)
                 return audio_only[0]["url"]
+        except Exception:
+            continue
+
+    watch_url = f"https://www.youtube.com/watch?v={video_id}"
+    for endpoint in COBALT_ENDPOINTS:
+        try:
+            data = http_post_json(
+                endpoint,
+                {"url": watch_url, "downloadMode": "audio"},
+                timeout=10,
+            )
+            if isinstance(data, dict) and data.get("url"):
+                return data["url"]
         except Exception:
             continue
 
