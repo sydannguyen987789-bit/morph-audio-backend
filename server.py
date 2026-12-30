@@ -131,13 +131,7 @@ def resolve_audio(url: str, format: str, request: Request):
 
     last_err = ""
     for target_url in target_urls:
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--force-ipv4",
-            target_url,
-            "-f",
+       
           cmd = [
             "yt-dlp",
             "--no-playlist",
