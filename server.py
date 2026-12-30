@@ -41,12 +41,29 @@ FORMAT_MAP = {
     "wav": ("wav", "0"),
 }
 
-
 SECRET_COOKIE_CANDIDATES = [
     Path("/etc/secrets/cookies.txt"),
     Path("cookies.txt"),
     Path("/app/cookies.txt"),
 ]
+
+
+def get_spotify_oembed(url: str) -> dict:
+    oembed_url = (
+        "https://open.spotify.com/oembed?url="
+        + urllib.parse.quote(url, safe="")
+    )
+    req = urllib.request.Request(
+        oembed_url,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def find_ytm_candidates(query: str) -> List[dict]:
+    results = ytmusic.search(query, filter="songs") or []
+    return [r for r in results if r.get("videoId")]
 
 
 def get_raw_cookies() -> str:
@@ -77,6 +94,7 @@ def health_check():
         "has_cookies": bool(get_raw_cookies()),
     }
 
+
 @app.get("/resolve")
 def resolve_audio(url: str, format: str, request: Request):
     if not url or not url.strip():
@@ -94,12 +112,14 @@ def resolve_audio(url: str, format: str, request: Request):
     if "open.spotify.com" in raw_input:
         try:
             meta = get_spotify_oembed(raw_input)
-            if not meta["title"]:
+            if not meta.get("title"):
                 raise ValueError("Empty title from oEmbed")
             search_query = meta["title"]
-            cover_url = meta["thumbnail"]
+            cover_url = meta.get("thumbnail_url") or ""
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Cannot read Spotify track info: {exc}")
+            raise HTTPException(
+                status_code=400, detail=f"Cannot read Spotify track info: {exc}"
+            )
 
     track_title = search_query
     if raw_input.startswith(("http://", "https://")) and "open.spotify.com" not in raw_input:
@@ -116,23 +136,26 @@ def resolve_audio(url: str, format: str, request: Request):
                 "message": "Không tìm thấy bản phát tương thích cho bài hát này.",
             }
         top = candidates[0]
-        artist_names = ", ".join(a.get("name", "") for a in top.get("artists", []) if a.get("name"))
+        artist_names = ", ".join(
+            a.get("name", "") for a in top.get("artists", []) if a.get("name")
+        )
         clean_title = top.get("title") or search_query
         track_title = f"{artist_names} - {clean_title}" if artist_names else clean_title
-        target_urls = [f"https://www.youtube.com/watch?v={c['videoId']}" for c in candidates[:2]]
+        target_urls = [
+            f"https://www.youtube.com/watch?v={c['videoId']}" for c in candidates[:2]
+        ]
 
     cookie_path = sync_cookie_file()
     job_id = str(uuid.uuid4())
     out_dir = DOWNLOAD_DIR / job_id
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    safe_name = re.sub(r'[\\/*?:"<>|]', "_", track_title).strip() or "audio"
+    safe_name = re.sub(r'[\\/:*?"<>|]+', "_", track_title).strip() or "audio"
     out_template = str(out_dir / f"{safe_name}.%(ext)s")
 
     last_err = ""
     for target_url in target_urls:
-       
-          cmd = [
+        cmd = [
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
@@ -153,13 +176,20 @@ def resolve_audio(url: str, format: str, request: Request):
             "-o",
             out_template,
         ]
+        if cookie_path:
+            cmd.extend(["--cookies", cookie_path])
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        files = list(out_dir.glob(f"*.{ext}"))
+        if proc.returncode == 0 and files:
+            file_path = files[0]
             base_url = str(request.base_url).rstrip("/")
             encoded_name = urllib.parse.quote(file_path.name)
             return {
                 "title": track_title,
                 "thumbnail": cover_url,
-                "url": f"{base_url}/file/{job_id}/{encoded_name}",
                 "format": fmt_key,
+                "url": f"{base_url}/file/{job_id}/{encoded_name}",
             }
         last_err = (proc.stderr or "").strip()[-250:]
 
