@@ -138,6 +138,15 @@ def resolve_audio(url: str, format: str, request: Request):
             "--force-ipv4",
             target_url,
             "-f",
+          cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "--force-ipv4",
+            "--extractor-args",
+            "youtube:player_client=web_safari,mweb,tv",
+            target_url,
+            "-f",
             "bestaudio/best",
             "-x",
             "--audio-format",
@@ -150,13 +159,6 @@ def resolve_audio(url: str, format: str, request: Request):
             "-o",
             out_template,
         ]
-        if cookie_path:
-            cmd.extend(["--cookies", cookie_path])
-
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-        files = list(out_dir.glob(f"*.{ext}"))
-        if proc.returncode == 0 and files:
-            file_path = files[0]
             base_url = str(request.base_url).rstrip("/")
             encoded_name = urllib.parse.quote(file_path.name)
             return {
