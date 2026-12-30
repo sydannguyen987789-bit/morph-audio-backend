@@ -76,13 +76,6 @@ def health_check():
         "ffmpeg": shutil.which("ffmpeg") is not None,
         "has_cookies": bool(get_raw_cookies()),
     }
-def health_check():
-    return {
-        "status": "ok",
-        "ffmpeg": shutil.which("ffmpeg") is not None,
-        "has_cookies": bool(os.environ.get("YT_COOKIES", "").strip()),
-    }
-
 
 @app.get("/resolve")
 def resolve_audio(url: str, format: str, request: Request):
